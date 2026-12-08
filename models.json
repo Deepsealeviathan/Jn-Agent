@@ -1,7 +1,15 @@
 {
   "default_model": "deepseek",
   "auto_approve": false,
-  "max_tool_steps": 20,
+  "max_tool_steps": 40,
+  "auto_continue_rounds": 1,
+  "strategy": "react",
+  "structured_review": true,
+  "guard": {
+    "max_repeat": 3,
+    "max_seconds": 1800
+  },
+  "pricing": {},
   "shell_timeout": 120,
   "context_compress": {
     "enabled": true,

@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import agent as core
+import runtime
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -170,6 +171,8 @@ def conversation_summary(record: dict) -> dict:
         "message_count": sum(1 for message in messages if message.get("role") == "user"),
         "usage": conversation_usage(record),
         "preview": preview,
+        "last_run_id": record.get("last_run_id") or "",
+        "run_status": record.get("run_status") or "",
     }
 
 
@@ -341,6 +344,11 @@ class SessionStore:
         )
         if record:
             agent.messages = record.get("messages") or []
+            agent.context_summary = str(record.get("context_summary") or "")
+            try:
+                agent.prompt_ratio = min(3.0, max(0.6, float(record.get("prompt_ratio") or 1.0)))
+            except (TypeError, ValueError):
+                agent.prompt_ratio = 1.0
             stored = record.get("usage") or {}
             if stored:
                 agent.usage.session[agent.alias] = {
@@ -395,6 +403,8 @@ class SessionStore:
         record["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         record["model"] = entry.agent.alias
         record["messages"] = sanitize_messages(entry.agent.messages)
+        record["context_summary"] = entry.agent.context_summary
+        record["prompt_ratio"] = round(float(entry.agent.prompt_ratio or 1.0), 3)
         usage = record.setdefault("usage", dict(EMPTY_USAGE))
         turn = result.get("turn") or {}
         usage["requests"] = int(usage.get("requests") or 0) + int(turn.get("requests") or 0)
@@ -492,6 +502,151 @@ class ApprovalBroker:
         return True
 
 
+class TurnRegistry:
+    """进程内的回合登记表。
+
+    回合在请求线程里继续执行，SSE 只是它的一个订阅者。连接中断（代理超时、
+    浏览器断网）不会影响执行结果，客户端可以用 turn_id 轮询取回最终答复。
+    """
+
+    def __init__(self, ttl: int = 3600, keep: int = 200, running_ttl: int = 7200):
+        self.lock = threading.Lock()
+        self.items: dict[str, dict] = {}
+        self.ttl = ttl
+        self.keep = keep
+        self.running_ttl = running_ttl
+
+    def _prune(self, now: float) -> None:
+        stale = [
+            key
+            for key, item in self.items.items()
+            if (item["state"] == "running" and now - item["updated"] > self.running_ttl)
+            or (item["state"] != "running" and now - item["updated"] > self.ttl)
+        ]
+        for key in stale:
+            self.items.pop(key, None)
+        if len(self.items) > self.keep:
+            finished = sorted(
+                (item for item in self.items.values() if item["state"] != "running"),
+                key=lambda item: item["updated"],
+            )
+            for item in finished[: len(self.items) - self.keep]:
+                self.items.pop(item["turn_id"], None)
+
+    def claim(self, turn_id: str, session_id: str) -> tuple[str, dict | None]:
+        """登记新回合。返回 (状态, 已存在的回合)。"""
+        now = time.time()
+        with self.lock:
+            self._prune(now)
+            existing = self.items.get(turn_id)
+            if existing:
+                return ("running" if existing["state"] == "running" else "done"), existing
+            for item in self.items.values():
+                if item["state"] == "running" and item["session_id"] == session_id:
+                    return "busy", item
+            item = {
+                "turn_id": turn_id,
+                "session_id": session_id,
+                "state": "running",
+                "started": now,
+                "updated": now,
+                "payload": None,
+                "error": "",
+            }
+            self.items[turn_id] = item
+            return "ok", item
+
+    def finish(self, turn_id: str, payload: dict) -> None:
+        now = time.time()
+        with self.lock:
+            item = self.items.get(turn_id)
+            if not item:
+                return
+            item["state"] = "done"
+            item["payload"] = payload
+            item["error"] = ""
+            item["updated"] = now
+
+    def fail(self, turn_id: str, error: str) -> None:
+        now = time.time()
+        with self.lock:
+            item = self.items.get(turn_id)
+            if not item:
+                return
+            item["state"] = "error"
+            item["error"] = str(error)[:2000]
+            item["updated"] = now
+
+    def get(self, turn_id: str) -> dict | None:
+        with self.lock:
+            item = self.items.get(turn_id)
+            return dict(item) if item else None
+
+    def view(self, item: dict) -> dict:
+        data = {
+            "turn_id": item["turn_id"],
+            "state": item["state"],
+            "elapsed": round(max(0.0, time.time() - item["started"]), 1),
+            "error": item["error"],
+        }
+        if item["state"] == "done" and item["payload"] is not None:
+            data["result"] = item["payload"]
+        return data
+
+
+class DecisionBroker:
+    """Blocking plan/task review checkpoints for team runs."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending: dict[str, dict] = {}
+
+    def request(self, run_id: str, kind: str, payload: dict, timeout: int = 900) -> dict:
+        decision_id = uuid.uuid4().hex[:12]
+        event = threading.Event()
+        item = {
+            "id": decision_id,
+            "run_id": run_id,
+            "kind": kind,
+            "payload": payload,
+            "created_at": time.time(),
+            "event": event,
+            "decision": None,
+        }
+        with self.lock:
+            now = time.time()
+            for key in [key for key, value in self.pending.items() if now - value["created_at"] > timeout + 60]:
+                self.pending.pop(key, None)
+            self.pending[decision_id] = item
+        event.wait(timeout)
+        with self.lock:
+            self.pending.pop(decision_id, None)
+        return item["decision"] or {"action": "cancel", "timeout": True}
+
+    def get(self, run_id: str) -> dict | None:
+        now = time.time()
+        with self.lock:
+            for item in self.pending.values():
+                if item["run_id"] == run_id and now - item["created_at"] <= 960:
+                    return {
+                        "id": item["id"],
+                        "run_id": item["run_id"],
+                        "kind": item["kind"],
+                        "payload": item["payload"],
+                        "created_at": item["created_at"],
+                    }
+        return None
+
+    def decide(self, decision_id: str, decision: dict) -> bool:
+        with self.lock:
+            item = self.pending.get(decision_id)
+            if not item:
+                return False
+            item["decision"] = dict(decision or {})
+        item["event"].set()
+        return True
+
+
 RANGES = {
     "24h": ("近24小时", timedelta(hours=24), "hour"),
     "7d": ("近7天", timedelta(days=7), "day"),
@@ -576,7 +731,29 @@ def stats_payload(log_path: Path, range_key: str) -> dict:
         },
         "series": build_series(range_key, current["series"], now),
         "by_model": by_model,
+        "by_role": agent_dimension(log_path, "role", since),
+        "by_sop": agent_dimension(log_path, "sop", since),
+        "by_run": agent_dimension(log_path, "run_id", since),
     }
+
+
+def agent_dimension(log_path: Path, field: str, since) -> list[dict]:
+    groups = core.aggregate_dimension(log_path, field, since=since)
+    items = []
+    for key, item in groups.items():
+        items.append(
+            {
+                "name": key,
+                "requests": item["requests"],
+                "prompt_tokens": item["prompt"],
+                "completion_tokens": item["completion"],
+                "cached_tokens": item["cached"],
+                "total_tokens": item["prompt"] + item["completion"],
+                "cost": round(item["cost"], 6),
+            }
+        )
+    items.sort(key=lambda item: item["total_tokens"], reverse=True)
+    return items
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -609,15 +786,47 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         self.close_connection = True
+        self._stream_lock = threading.Lock()
+        self._stream_stop = threading.Event()
 
-    def _stream_send(self, event: dict) -> bool:
-        payload = json.dumps(event, ensure_ascii=False).encode("utf-8")
+    def _stream_write(self, chunk: bytes) -> bool:
+        lock = getattr(self, "_stream_lock", None)
         try:
-            self.wfile.write(b"data: " + payload + b"\n\n")
-            self.wfile.flush()
+            if lock is not None:
+                with lock:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            else:
+                self.wfile.write(chunk)
+                self.wfile.flush()
             return True
         except (BrokenPipeError, ConnectionResetError, OSError):
             return False
+
+    def _stream_send(self, event: dict) -> bool:
+        payload = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        return self._stream_write(b"data: " + payload + b"\n\n")
+
+    def _stream_heartbeat(self, interval: float = 10.0):
+        """定期发 SSE 注释帧，避免代理或 NAT 因长时间无数据而断开连接。"""
+        stop = getattr(self, "_stream_stop", None)
+        if stop is None:
+            return None
+
+        def loop():
+            while not stop.wait(interval):
+                if not self._stream_write(b": keepalive\n\n"):
+                    stop.set()
+                    return
+
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        return thread
+
+    def _stream_finish(self):
+        stop = getattr(self, "_stream_stop", None)
+        if stop is not None:
+            stop.set()
 
     def _authorized(self) -> bool:
         token = self.server.token
@@ -633,6 +842,31 @@ class Handler(BaseHTTPRequestHandler):
             return True
         self._json(401, {"error": "未授权：缺少或错误的访问令牌"})
         return False
+
+    def _send_file(self, target: Path):
+        try:
+            handle = target.open("rb")
+        except OSError:
+            self._json(404, {"error": "文件不存在"})
+            return
+        with handle:
+            size = os.fstat(handle.fileno()).st_size
+            name = target.name
+            ascii_name = name.encode("ascii", "ignore").decode("ascii").replace('"', "_").strip()
+            ascii_base = ascii_name.rsplit(".", 1)[0] if "." in ascii_name else ascii_name
+            if not re.search(r"[A-Za-z0-9]", ascii_base):
+                ascii_name = "download" + target.suffix
+            disposition = (
+                f'attachment; filename="{ascii_name}"; '
+                f"filename*=UTF-8''{quote(name, safe='')}"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", disposition)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            shutil.copyfileobj(handle, self.wfile)
 
     def _send_download(self, raw_name: str):
         name = unquote(raw_name)
@@ -673,6 +907,265 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.copyfileobj(handle, self.wfile)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+    @staticmethod
+    def _parse_budget(raw) -> "runtime.Budget":
+        data = raw if isinstance(raw, dict) else {}
+        try:
+            max_tokens = max(0, min(50_000_000, int(data.get("max_tokens") or 0)))
+        except (TypeError, ValueError):
+            max_tokens = 0
+        try:
+            max_cost = max(0.0, min(10_000.0, float(data.get("max_cost") or 0.0)))
+        except (TypeError, ValueError):
+            max_cost = 0.0
+        try:
+            max_seconds = max(0, min(86_400, int(data.get("max_seconds") or 0)))
+        except (TypeError, ValueError):
+            max_seconds = 0
+        return runtime.Budget(max_tokens=max_tokens, max_cost=max_cost, max_seconds=max_seconds)
+
+    @staticmethod
+    def _sanitize_roles(raw) -> dict:
+        roles: dict = {}
+        if not isinstance(raw, dict):
+            return roles
+        for role, cfg in raw.items():
+            if role not in runtime.ROLES or not isinstance(cfg, dict):
+                continue
+            item: dict = {}
+            model = str(cfg.get("model") or "").strip()
+            if model:
+                item["model"] = model
+            variant = str(cfg.get("variant") or "").strip()
+            allowed = runtime.ROLE_VARIANTS.get(role) or {}
+            if variant in allowed or variant == "standard":
+                item["variant"] = variant
+            if isinstance(cfg.get("thinking"), bool):
+                item["thinking"] = cfg["thinking"]
+            if item:
+                roles[role] = item
+        return roles
+
+    def _handle_team_run(self, body: dict, run_id: str | None = None) -> None:
+        wanted_model = (body.get("model") or "").strip()
+        approval_mode = (body.get("approval_mode") or "necessary").strip()
+        if approval_mode not in ("always", "necessary", "auto"):
+            approval_mode = "necessary"
+        sop = str(body.get("sop") or "custom").strip()
+        if sop not in runtime.SOP_TEMPLATES:
+            sop = "custom"
+        strategy = str(body.get("strategy") or "plan").strip()
+        if strategy not in ("plan", "ordered", "react"):
+            strategy = "plan"
+        review_mode = str(body.get("review_mode") or "auto").strip()
+        if review_mode not in ("auto", "human", "off"):
+            review_mode = "auto"
+        roles = self._sanitize_roles(body.get("roles"))
+        budget = self._parse_budget(body.get("budget"))
+        thinking_value = body.get("thinking")
+        thinking = bool(thinking_value) if isinstance(thinking_value, bool) else None
+
+        state: runtime.RunState | None = None
+        if run_id:
+            state = self.server.runs.load(run_id)
+            if not state:
+                self._json(404, {"error": "运行不存在"})
+                return
+            if state.status == "done":
+                self._json(
+                    200,
+                    {
+                        "session_id": state.conversation_id,
+                        "model": "",
+                        "answer": "该运行已完成。",
+                        "run": state.summary(),
+                        "plan": state.plan.to_dict() if state.plan else None,
+                        "artifacts": [item.to_dict() for item in state.artifacts],
+                        "usage": {
+                            "budget": state.budget.to_dict(),
+                        },
+                    },
+                )
+                return
+            session_id, entry = self.server.store.get(state.conversation_id or None)
+            message = state.goal
+            state.strategy = strategy
+            state.sop = sop
+            state.review_mode = review_mode
+            if roles:
+                for role, cfg in roles.items():
+                    state.roles.setdefault(role, {}).update(cfg)
+            state.status = "planning"
+            state.error = ""
+        else:
+            message = body.get("message")
+            if not isinstance(message, str) or not message.strip():
+                self._json(400, {"error": "message 不能为空"})
+                return
+            if len(message) > 200_000:
+                self._json(400, {"error": "message 过长"})
+                return
+            session_id, entry = self.server.store.get((body.get("session_id") or "").strip() or None)
+            if wanted_model and wanted_model not in entry.agent.models:
+                self._json(400, {"error": f"未知模型 '{wanted_model}'"})
+                return
+            state = runtime.RunState(
+                id=runtime.new_id("r", 12),
+                conversation_id=session_id,
+                goal=message.strip(),
+                mode="team",
+                strategy=strategy,
+                sop=sop,
+                review_mode=review_mode,
+                roles=roles,
+                budget=budget,
+            )
+
+        wants_stream = "text/event-stream" in (self.headers.get("Accept") or "").lower()
+        events: list[dict] = []
+        stream_state = {"open": wants_stream}
+        if wants_stream:
+            self._stream_start()
+            self._stream_heartbeat()
+
+        def sink(event: dict) -> None:
+            item = display_event(event)
+            item.setdefault("run_id", state.id)
+            item.setdefault("conversation_id", session_id)
+            if wants_stream:
+                if stream_state["open"]:
+                    stream_state["open"] = self._stream_send(item)
+            else:
+                events.append(item)
+
+        before = {"requests": 0, "prompt": 0, "completion": 0, "cached": 0}
+        result: dict = {}
+        runner = None
+        with entry.lock:
+            if wanted_model and wanted_model in entry.agent.models:
+                entry.agent.alias = wanted_model
+                entry.agent.model = entry.agent._model()
+            entry.agent.approval_mode = approval_mode
+            entry.agent.auto_approve = approval_mode == "auto"
+            entry.agent.approval_handler = lambda name, arguments: self.server.approvals.request(
+                state.id, name, arguments
+            )
+            entry.agent.event_sink = sink
+            before = entry.agent.usage.session_totals()
+            runner = core.TeamRunner(
+                entry.agent,
+                state,
+                self.server.runs,
+                emit=sink,
+                decision_handler=lambda rid, kind, payload: self.server.decisions.request(rid, kind, payload),
+            )
+            try:
+                result = runner.run()
+            except core.BudgetExceeded as exc:
+                state.status = "failed"
+                state.error = str(exc)
+                self.server.runs.save(state)
+                if wants_stream:
+                    if stream_state["open"]:
+                        self._stream_send({"type": "error", "error": str(exc), "run_id": state.id})
+                else:
+                    self._json(502, {"error": str(exc), "run_id": state.id})
+                return
+            except core.AgentError as exc:
+                state.status = "failed"
+                state.error = str(exc)
+                self.server.runs.save(state)
+                if wants_stream:
+                    if stream_state["open"]:
+                        self._stream_send({"type": "error", "error": str(exc), "run_id": state.id})
+                else:
+                    self._json(502, {"error": str(exc), "run_id": state.id})
+                return
+            except Exception as exc:
+                traceback.print_exc()
+                state.status = "failed"
+                state.error = f"内部错误：{exc}"
+                self.server.runs.save(state)
+                if wants_stream:
+                    if stream_state["open"]:
+                        self._stream_send(
+                            {"type": "error", "error": f"内部错误：{exc}", "run_id": state.id}
+                        )
+                else:
+                    self._json(500, {"error": f"内部错误：{exc}", "run_id": state.id})
+                return
+            finally:
+                entry.agent.event_sink = None
+                entry.agent.approval_handler = None
+                entry.agent.budget = None
+                try:
+                    if runner is not None:
+                        runner._restore()
+                except Exception:
+                    pass
+                entry.agent.set_usage_context()
+
+            after = entry.agent.usage.session_totals()
+            turn = {
+                "requests": max(0, after["requests"] - before["requests"]),
+                "prompt_tokens": max(0, after["prompt"] - before["prompt"]),
+                "completion_tokens": max(0, after["completion"] - before["completion"]),
+                "cached_tokens": max(0, after["cached"] - before["cached"]),
+            }
+            turn["total_tokens"] = turn["prompt_tokens"] + turn["completion_tokens"]
+            result.setdefault("answer", "")
+            result["turn"] = turn
+            result["model"] = entry.agent.alias
+            result["session"] = {
+                "requests": after["requests"],
+                "prompt_tokens": after["prompt"],
+                "completion_tokens": after["completion"],
+                "cached_tokens": after["cached"],
+                "total_tokens": after["prompt"] + after["completion"],
+            }
+            result["context_tokens"] = entry.agent.usage.last_prompt
+            result["max_context"] = int(entry.agent._model().get("max_context") or 0)
+            if thinking is not None:
+                entry.record["thinking"] = thinking
+            try:
+                record = self.server.store.persist(entry, state.goal, result)
+            except OSError:
+                traceback.print_exc()
+                record = entry.record
+            record["last_run_id"] = state.id
+            record["run_status"] = state.status
+            self.server.store.conversations.save(record)
+            state.conversation_id = session_id
+            self.server.runs.save(state)
+
+        payload = {
+            "session_id": session_id,
+            "turn_id": state.id,
+            "model": result["model"],
+            "answer": result.get("answer") or "",
+            "run": state.summary(),
+            "plan": result.get("plan"),
+            "artifacts": result.get("artifacts") or [],
+            "usage": {
+                "turn": turn,
+                "session": result["session"],
+                "context_tokens": result["context_tokens"],
+                "max_context": result["max_context"],
+                "budget": state.budget.to_dict(),
+            },
+            "conversation": {
+                "id": session_id,
+                "title": record.get("title"),
+                "usage": conversation_usage(record),
+            },
+        }
+        if wants_stream:
+            if stream_state["open"]:
+                self._stream_send({"type": "done", "payload": payload})
+            self._stream_finish()
+        else:
+            self._json(200, payload)
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -747,11 +1240,93 @@ class Handler(BaseHTTPRequestHandler):
             approval = self.server.approvals.get(turn_id) if turn_id else None
             self._json(200, {"approval": approval})
             return
+        if path.startswith("/api/turns/"):
+            tid = path[len("/api/turns/"):].strip()
+            item = self.server.turns.get(tid)
+            if not item:
+                self._json(404, {"error": "回合不存在或已过期"})
+                return
+            self._json(200, self.server.turns.view(item))
+            return
         if path == "/api/downloads":
             self._json(
                 200,
                 {"dir": str(core.DOWNLOAD_DIR), "files": list_downloads()},
             )
+            return
+        if path == "/api/sops":
+            self._json(200, {"sops": runtime.sop_payload()})
+            return
+        if path == "/api/prompts":
+            self._json(200, {"prompts": runtime.prompts_payload()})
+            return
+        if path == "/api/decisions":
+            query = parse_qs(urlparse(self.path).query)
+            run_id = (query.get("run_id") or [""])[0].strip()
+            decision = self.server.decisions.get(run_id) if run_id else None
+            self._json(200, {"decision": decision})
+            return
+        if path == "/api/runs":
+            query = parse_qs(urlparse(self.path).query)
+            conversation_id = (query.get("conversation_id") or [""])[0].strip()
+            self._json(
+                200,
+                {"runs": self.server.runs.list(conversation_id=conversation_id or None)},
+            )
+            return
+        if path.startswith("/api/runs/"):
+            rest = path[len("/api/runs/"):].strip("/")
+            parts = rest.split("/")
+            run_id = parts[0] if parts else ""
+            if not runtime.RunStore.valid_id(run_id):
+                self._json(404, {"error": "运行不存在"})
+                return
+            state = self.server.runs.load(run_id)
+            if not state:
+                self._json(404, {"error": "运行不存在"})
+                return
+            if len(parts) == 1:
+                self._json(200, {"run": state.to_dict()})
+                return
+            if parts[1] == "events":
+                self._json(200, {"events": state.events})
+                return
+            if parts[1] == "artifacts":
+                items = []
+                seen = set()
+                for artifact in list(state.artifacts) + self.server.runs.scan_artifacts(state):
+                    if artifact.path in seen:
+                        continue
+                    seen.add(artifact.path)
+                    item = artifact.to_dict()
+                    item["url"] = f"/api/runs/{run_id}/artifact/{quote(artifact.name)}"
+                    items.append(item)
+                self._json(200, {"artifacts": items})
+                return
+            if parts[1] == "artifact" and len(parts) >= 3:
+                name = unquote("/".join(parts[2:]))
+                directory = self.server.runs.artifacts_dir(run_id).resolve()
+                target = (directory / name).resolve()
+                if directory not in target.parents or not target.is_file():
+                    self._json(404, {"error": "文件不存在"})
+                    return
+                self._send_file(target)
+                return
+            if parts[1] == "memory":
+                record = self.server.store.conversations.load(state.conversation_id)
+                messages = (record or {}).get("messages") or []
+                self._json(
+                    200,
+                    {
+                        "run_id": run_id,
+                        "summary": (record or {}).get("summary") or "",
+                        "notes": state.notes[-50:],
+                        "messages": messages[-30:],
+                        "plan": state.plan.to_dict() if state.plan else None,
+                    },
+                )
+                return
+            self._json(404, {"error": "not found"})
             return
         if path.startswith("/downloads/"):
             self._send_download(path[len("/downloads/"):])
@@ -785,7 +1360,20 @@ class Handler(BaseHTTPRequestHandler):
         approval_id = None
         if path.startswith("/api/approvals/"):
             approval_id = path[len("/api/approvals/"):].strip("/")
-        if path not in ("/api/chat", "/api/reset") and not pin_id and not approval_id:
+        run_action = None
+        run_id = ""
+        if path == "/api/runs":
+            run_action = "start"
+        elif path.startswith("/api/runs/"):
+            parts = [part for part in path[len("/api/runs/"):].split("/") if part]
+            if len(parts) == 2 and parts[1] in ("decision", "resume"):
+                run_action, run_id = parts[1], parts[0]
+        if (
+            path not in ("/api/chat", "/api/reset")
+            and not pin_id
+            and not approval_id
+            and not run_action
+        ):
             self._json(404, {"error": "not found"})
             return
         try:
@@ -813,6 +1401,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "审批请求不存在或已过期"})
                 return
             self._json(200, {"ok": True, "approved": bool(body.get("approved"))})
+            return
+
+        if run_action == "decision":
+            if not runtime.RunStore.valid_id(run_id):
+                self._json(404, {"error": "运行不存在"})
+                return
+            decision_id = str(body.get("decision_id") or "").strip()
+            if not re.fullmatch(r"[0-9a-f]{8,32}", decision_id):
+                self._json(404, {"error": "决策请求不存在或已过期"})
+                return
+            decision = {
+                "action": str(body.get("action") or "approve").strip(),
+                "tasks": body.get("tasks") if isinstance(body.get("tasks"), list) else None,
+                "note": str(body.get("note") or ""),
+            }
+            ok = self.server.decisions.decide(decision_id, decision)
+            if not ok:
+                self._json(404, {"error": "决策请求不存在或已过期"})
+                return
+            self._json(200, {"ok": True})
+            return
+
+        if run_action in ("start", "resume"):
+            self._handle_team_run(body, run_id=run_id if run_action == "resume" else None)
             return
 
         if path == "/api/reset":
@@ -854,11 +1466,31 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", turn_id):
             turn_id = uuid.uuid4().hex[:16]
 
+        claim_state, claimed = self.server.turns.claim(turn_id, session_id)
+        if claim_state in ("busy", "running") and claimed is not None:
+            self._json(
+                409,
+                {
+                    "error": "上一条消息仍在执行，完成后会自动显示结果",
+                    "turn_id": claimed["turn_id"],
+                    "state": claimed["state"],
+                },
+            )
+            return
+        if claim_state == "done" and claimed is not None and claimed.get("payload"):
+            self._json(200, claimed["payload"])
+            return
+
         wants_stream = "text/event-stream" in (self.headers.get("Accept") or "").lower()
         events: list[dict] = []
         stream_state = {"open": wants_stream}
         if wants_stream:
-            self._stream_start()
+            try:
+                self._stream_start()
+            except OSError:
+                self.server.turns.fail(turn_id, "客户端连接已断开")
+                return
+            self._stream_heartbeat()
 
         def sink(event: dict) -> None:
             if wants_stream:
@@ -880,6 +1512,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = entry.agent.turn(message.strip(), thinking=thinking)
             except core.AgentError as exc:
+                self.server.turns.fail(turn_id, str(exc))
                 if wants_stream:
                     if stream_state["open"]:
                         self._stream_send({"type": "error", "error": str(exc), "session_id": session_id})
@@ -888,6 +1521,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             except Exception as exc:
                 traceback.print_exc()
+                self.server.turns.fail(turn_id, f"内部错误：{exc}")
                 if wants_stream:
                     if stream_state["open"]:
                         self._stream_send(
@@ -922,9 +1556,11 @@ class Handler(BaseHTTPRequestHandler):
                 "usage": conversation_usage(record),
             },
         }
+        self.server.turns.finish(turn_id, payload)
         if wants_stream:
             if stream_state["open"]:
                 self._stream_send({"type": "done", "payload": payload})
+            self._stream_finish()
         else:
             self._json(200, payload)
 
@@ -960,12 +1596,25 @@ def build_models_payload(cfg: dict) -> dict:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="多模型 Agent 的 Web/HTTP 服务")
-    parser.add_argument("--host", default="0.0.0.0", help="监听地址，默认 0.0.0.0")
-    parser.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
-    parser.add_argument("-m", "--model", help="默认模型别名")
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("AGENT_HOST") or "0.0.0.0",
+        help="监听地址，默认 0.0.0.0（可用 AGENT_HOST 覆盖）",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("AGENT_PORT") or 8000),
+        help="监听端口，默认 8000（可用 AGENT_PORT 覆盖）",
+    )
+    parser.add_argument("-m", "--model", default=os.environ.get("AGENT_DEFAULT_MODEL") or None, help="默认模型别名")
     parser.add_argument("--auto", action="store_true", help="自动确认 shell/写文件（Web 模式通常需要）")
     parser.add_argument("--no-tools", action="store_true", help="禁用工具调用")
-    parser.add_argument("--token", help="指定访问令牌；省略则读取或生成 ~/.multi-model-agent/server.token")
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("AGENT_TOKEN") or None,
+        help="指定访问令牌；省略则读取或生成 ~/.multi-model-agent/server.token（可用 AGENT_TOKEN 覆盖）",
+    )
     parser.add_argument("--config", help="指定 models.json")
     return parser.parse_args(argv)
 
@@ -995,6 +1644,9 @@ def main(argv: list[str] | None = None) -> int:
     httpd.daemon_threads = True
     httpd.store = store
     httpd.approvals = ApprovalBroker()
+    httpd.decisions = DecisionBroker()
+    httpd.turns = TurnRegistry()
+    httpd.runs = runtime.RunStore(core.AGENT_HOME / "runs")
     httpd.token = token
     httpd.models_payload = models_payload
     httpd.usage_log = core.expand(cfg.get("usage_log") or (core.AGENT_HOME / "usage.jsonl"))

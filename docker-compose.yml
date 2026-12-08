@@ -1,0 +1,28 @@
+services:
+  agent:
+    build: .
+    image: multi-model-agent:latest
+    container_name: multi-model-agent
+    restart: unless-stopped
+    ports:
+      - "${AGENT_PORT:-8010}:8010"
+    environment:
+      AGENT_HOME: /data
+      AGENT_USAGE_LOG: /data/usage.jsonl
+      AGENT_PORT: "8010"
+      AGENT_TOKEN: "${AGENT_TOKEN:-}"
+      AGENT_DEFAULT_MODEL: "${AGENT_DEFAULT_MODEL:-deepseek}"
+      KIMI_API_KEY: "${KIMI_API_KEY:-}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      AGENT_BASE_URL_KIMI: "${AGENT_BASE_URL_KIMI:-}"
+      AGENT_BASE_URL_DEEPSEEK: "${AGENT_BASE_URL_DEEPSEEK:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - agent-data:/data
+    mem_limit: 256m
+    cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  agent-data:

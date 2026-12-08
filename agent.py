@@ -18,6 +18,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+import runtime
+
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -156,6 +158,31 @@ CLARIFY_REPLY = (
     "4. 是否需要保存为文件\n\n"
     "你回复具体要求或「开始」后，我再生成内容。"
 )
+WRAPUP_SYSTEM_PROMPT = (
+    "你是一个执行型 Agent 的总结器。用户交给 Agent 一个任务，Agent 已经执行了若干步骤。"
+    "请根据给出的执行记录，用用户使用的语言直接输出给用户的最终答复："
+    "说明已完成的工作与关键结论、涉及的文件或命令、未完成的部分，以及建议的下一步。"
+    "不要调用工具，不要输出空内容。"
+)
+WRAPUP_CONSTRAINT = (
+    "注意：这是工具调用轮次达到上限后的收尾总结。请在第一句说明本轮已达到工具调用上限，"
+    "并告诉用户回复「继续」可以接着做。"
+)
+EMPTY_REPLY_NUDGE = (
+    "\n\n【回复要求】上一次请求没有得到可见文字。"
+    "请直接输出给用户的文字回复；如果需要继续操作，可以调用工具。禁止输出空内容。"
+)
+EVAL_SYSTEM_PROMPT = (
+    "你是执行型 Agent 的任务验收器。根据用户请求、执行记录和候选最终答复，"
+    "判断任务是否已经完成并满足用户的要求。"
+    "如果用户请求本身是在询问能力或等待用户确认参数，视为已满足。"
+    "只输出一行 JSON，不要输出任何其他文字，格式为："
+    '{"satisfied": true, "reason": "简要说明", "next_steps": "未完成时还需要执行什么"}'
+)
+AUTO_CONTINUE_CONSTRAINT = (
+    "\n\n【自动继续】上一轮达到工具调用上限后，验收认为任务尚未完成。"
+    "请继续完成剩余工作；不要重复已经完成的步骤。"
+)
 
 
 def is_generation_inquiry(text: str) -> bool:
@@ -171,8 +198,38 @@ def is_generation_inquiry(text: str) -> bool:
     return bool(INQUIRY_HINT_RE.search(text))
 
 
+def parse_verdict(raw: str) -> dict:
+    """解析验收模型输出的 JSON；无法解析时按“已满足”处理。"""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = "\n".join(line for line in text.splitlines() if not line.strip().startswith("```"))
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return {"satisfied": True, "reason": "验收结果无法解析，按已完成处理"}
+    try:
+        data = json.loads(text[start : end + 1])
+    except (json.JSONDecodeError, ValueError):
+        return {"satisfied": True, "reason": "验收结果无法解析，按已完成处理"}
+    if not isinstance(data, dict):
+        return {"satisfied": True, "reason": "验收结果无法解析，按已完成处理"}
+    satisfied = data.get("satisfied", True)
+    if isinstance(satisfied, str):
+        satisfied = satisfied.strip().lower() in {"true", "yes", "1", "satisfied"}
+    else:
+        satisfied = bool(satisfied)
+    return {
+        "satisfied": satisfied,
+        "reason": str(data.get("reason") or ""),
+        "next_steps": str(data.get("next_steps") or ""),
+    }
+
+
 class AgentError(Exception):
     pass
+
+
+class ContextOverflow(AgentError):
+    """接口因上下文过长拒绝请求；调用方应压缩后重试或给出可见说明。"""
 
 
 class HTTPStatusError(AgentError):
@@ -182,11 +239,20 @@ class HTTPStatusError(AgentError):
         super().__init__(f"HTTP {code}: {body[:500]}")
 
 
+class BudgetExceeded(AgentError):
+    pass
+
+
+class GuardStop(AgentError):
+    pass
+
+
 def default_config() -> dict:
     return {
         "default_model": "deepseek",
         "auto_approve": False,
-        "max_tool_steps": 20,
+        "max_tool_steps": 40,
+        "auto_continue_rounds": 1,
         "shell_timeout": 120,
         "context_compress": {
             "enabled": True,
@@ -281,6 +347,24 @@ def merge_config(base: dict, extra: dict) -> dict:
     return base
 
 
+def apply_env_overrides(cfg: dict) -> dict:
+    """Allow AGENT_BASE_URL_<PROVIDER> / AGENT_USAGE_LOG to override config (container friendly)."""
+    usage_log = os.environ.get("AGENT_USAGE_LOG")
+    if usage_log and usage_log.strip():
+        cfg["usage_log"] = usage_log.strip()
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        return cfg
+    for name, provider in providers.items():
+        if not isinstance(provider, dict):
+            continue
+        key = "AGENT_BASE_URL_" + re.sub(r"[^A-Za-z0-9]+", "_", str(name)).upper()
+        value = os.environ.get(key)
+        if value and value.strip():
+            provider["base_url"] = value.strip()
+    return cfg
+
+
 def load_config() -> dict:
     if not CONFIG_PATH.exists():
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -304,6 +388,7 @@ def load_config() -> dict:
         if not isinstance(local_cfg, dict):
             raise AgentError(f"本地覆盖配置必须是 JSON 对象：{local_path}")
         cfg = merge_config(cfg, local_cfg)
+    apply_env_overrides(cfg)
     if not cfg.get("models"):
         raise AgentError(f"配置文件 {CONFIG_PATH} 缺少 models 段")
     if not cfg.get("providers"):
@@ -383,6 +468,33 @@ def estimate_tokens(text: str) -> int:
 
 
 COMPRESS_DEFAULT_THRESHOLD = 186 * 1024
+
+# 接口报错里出现这些片段时按「上下文超限」处理：先压缩再重试一次，
+# 而不是把原始 HTTP 400 直接抛给用户，导致整轮没有任何回复。
+CONTEXT_ERROR_MARKERS = (
+    "context length",
+    "context_length",
+    "maximum context",
+    "context window",
+    "prompt is too long",
+    "input is too long",
+    "too many tokens",
+    "token limit",
+    "reduce the length",
+    "string too long",
+)
+
+
+def is_context_error(text: str) -> bool:
+    lowered = (text or "").lower()
+    if any(marker in lowered for marker in CONTEXT_ERROR_MARKERS):
+        return True
+    if "上下文" in lowered and any(word in lowered for word in ("超出", "超过", "过长", "太长", "上限")):
+        return True
+    if "长度" in lowered and "超" in lowered:
+        return True
+    return False
+
 
 COMPRESS_SYSTEM_PROMPT = (
     "你是一个对话上下文压缩器。请把给出的历史对话压缩成一段简洁的中文摘要，供后续对话继续使用。\n"
@@ -531,6 +643,36 @@ def aggregate_usage(log_path: Path, since: datetime | None = None, bucket: str =
     except OSError:
         pass
     return {"totals": totals, "by_model": by_model, "series": series}
+
+
+def aggregate_dimension(log_path: Path, field: str, since: datetime | None = None) -> dict:
+    """Group usage records by an optional metadata field (role/sop/run_id)."""
+    groups: dict[str, dict] = {}
+    if not log_path.exists():
+        return groups
+    try:
+        with log_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                timestamp = parse_timestamp(record.get("ts"))
+                if since is not None and (timestamp is None or timestamp < since):
+                    continue
+                key = str(record.get(field) or "未标注")
+                item = groups.setdefault(
+                    key,
+                    {"requests": 0, "prompt": 0, "completion": 0, "cached": 0, "cost": 0.0},
+                )
+                item["requests"] += 1
+                item["prompt"] += int(record.get("prompt_tokens") or 0)
+                item["completion"] += int(record.get("completion_tokens") or 0)
+                item["cached"] += int(record.get("cached_tokens") or 0)
+                item["cost"] += float(record.get("cost") or 0.0)
+    except OSError:
+        pass
+    return groups
 
 
 def post_json(url: str, headers: dict, payload: dict, timeout: float) -> dict:
@@ -821,6 +963,31 @@ def call_openai(
             }
         )
 
+    if not tool_calls:
+        legacy = message.get("function_call")
+        if isinstance(legacy, dict) and legacy.get("name"):
+            raw_args = legacy.get("arguments") or "{}"
+            try:
+                arguments = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            except json.JSONDecodeError:
+                arguments = {"__raw_arguments__": raw_args}
+            tool_calls.append(
+                {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "name": legacy.get("name") or "",
+                    "arguments": arguments,
+                }
+            )
+
+    raw_content = message.get("content")
+    if isinstance(raw_content, list):
+        text = "".join(
+            part.get("text") or "" for part in raw_content if isinstance(part, dict)
+        )
+    else:
+        text = str(raw_content or "")
+    reasoning_text = message.get("reasoning_content") or message.get("reasoning") or ""
+
     usage = data.get("usage") or {}
     if usage:
         details = usage.get("prompt_tokens_details") or {}
@@ -833,8 +1000,8 @@ def call_openai(
     else:
         normalized = None
     return {
-        "text": (message.get("content") or "").strip(),
-        "reasoning": (message.get("reasoning_content") or message.get("reasoning") or "").strip(),
+        "text": text.strip(),
+        "reasoning": str(reasoning_text).strip(),
         "tool_calls": tool_calls,
         "usage": normalized,
         "blocks": None,
@@ -850,7 +1017,7 @@ class UsageTracker:
         self.last_prompt = 0
         self.requests = 0
 
-    def record(self, alias: str, model_id: str, usage: dict) -> dict:
+    def record(self, alias: str, model_id: str, usage: dict, meta: dict | None = None) -> dict:
         prompt = int(usage.get("prompt_tokens") or 0)
         completion = int(usage.get("completion_tokens") or 0)
         cached = int(usage.get("cached_tokens") or 0)
@@ -864,7 +1031,11 @@ class UsageTracker:
             "cached_tokens": cached,
             "total_tokens": prompt + completion,
             "estimated": bool(usage.get("estimated")),
+            "cost": round(float(usage.get("cost") or 0.0), 6),
         }
+        for key, value in (meta or {}).items():
+            if value not in (None, "", []):
+                record[key] = value
         item = self.session.setdefault(
             alias,
             {"model": model_id, "requests": 0, "prompt": 0, "completion": 0, "cached": 0},
@@ -991,7 +1162,15 @@ class Agent:
         self.turn_constraint = ""
         self.context_summary = ""
         self.archive = []
+        self.budget = None
+        self.usage_meta: dict = {}
+        self.strategy = str(cfg.get("strategy") or "react")
+        guard_cfg = cfg.get("guard") or {}
+        self.guard_max_repeat = int(guard_cfg.get("max_repeat") or 3)
+        self.guard_max_seconds = int(guard_cfg.get("max_seconds") or 1800)
         self._compress_usage = {"requests": 0, "prompt": 0, "completion": 0, "cached": 0}
+        # 估算值与接口实际 prompt 用量的比例，用来校正上下文估算（长会话下通常低估 30%~50%）
+        self.prompt_ratio = 1.0
         log_path = expand(cfg.get("usage_log") or (AGENT_HOME / "usage.jsonl"))
         session_id = session_id or (datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6])
         self.usage = UsageTracker(log_path, session_id)
@@ -1041,6 +1220,37 @@ class Agent:
         self.model = self._model()
         print(f"已切换到 {alias} · {self.model.get('display') or self.model['model']}")
 
+    def _pricing_for(self, alias: str) -> dict:
+        pricing = self.cfg.get("pricing") or {}
+        model_cfg = self.models.get(alias) or {}
+        return (
+            pricing.get(alias)
+            or pricing.get(model_cfg.get("model"))
+            or model_cfg.get("pricing")
+            or {}
+        )
+
+    def _budget_guard(self) -> None:
+        if not self.budget:
+            return
+        reason = self.budget.check()
+        if reason:
+            raise BudgetExceeded(reason)
+
+    def _budget_account(self, record: dict, alias: str) -> None:
+        if not self.budget:
+            return
+        tokens = int(record.get("total_tokens") or 0)
+        cost = float(record.get("cost") or 0.0)
+        self.budget.add(tokens, cost)
+        self._emit(
+            "budget",
+            budget=self.budget.to_dict(),
+            tokens=tokens,
+            cost=round(cost, 6),
+            alias=alias,
+        )
+
     def _call_model(
         self,
         messages: list,
@@ -1050,7 +1260,10 @@ class Agent:
         force_no_thinking: bool = False,
         thinking: bool | None = None,
         system_override: str | None = None,
+        account_budget: bool = True,
     ) -> dict:
+        if account_budget:
+            self._budget_guard()
         target_alias = alias or self.alias
         model_cfg = self.models[target_alias]
         provider_name, provider = (
@@ -1070,43 +1283,56 @@ class Agent:
 
         configured_max = int(max_tokens or model_cfg.get("max_tokens") or 8192)
         max_context = int(model_cfg.get("max_context") or 0)
+        prompt_estimate = estimate_messages_tokens(messages, system_prompt, tools)
+        calibrated_estimate = int(prompt_estimate * self.prompt_ratio)
         if model_cfg.get("max_tokens_from_context") and max_context:
-            prompt_estimate = estimate_messages_tokens(messages, system_prompt, tools)
-            configured_max = min(configured_max, max(1024, max_context - prompt_estimate - 8192))
+            configured_max = min(configured_max, max(1024, max_context - calibrated_estimate - 8192))
         if thinking_enabled and not force_no_thinking:
             configured_max = min(configured_max, int(model_cfg.get("thinking_max_tokens") or configured_max))
 
-        if protocol == "anthropic":
-            reply = call_anthropic(
-                provider, provider_name, model_cfg, messages, system_prompt, tools, configured_max
-            )
-        elif protocol == "openai":
-            reply = call_openai(
-                provider,
-                provider_name,
-                model_cfg,
-                messages,
-                system_prompt,
-                tools,
-                configured_max,
-                extra_body=extra_body,
-            )
-        else:
-            raise AgentError(f"未知 protocol '{protocol}'")
+        try:
+            if protocol == "anthropic":
+                reply = call_anthropic(
+                    provider, provider_name, model_cfg, messages, system_prompt, tools, configured_max
+                )
+            elif protocol == "openai":
+                reply = call_openai(
+                    provider,
+                    provider_name,
+                    model_cfg,
+                    messages,
+                    system_prompt,
+                    tools,
+                    configured_max,
+                    extra_body=extra_body,
+                )
+            else:
+                raise AgentError(f"未知 protocol '{protocol}'")
+        except AgentError as exc:
+            if is_context_error(str(exc)):
+                raise ContextOverflow(str(exc)) from None
+            raise
 
         usage = reply.get("usage")
         estimated = False
         if not usage:
             estimated = True
-            prompt_estimate = estimate_messages_tokens(messages, system_prompt, tools)
             usage = {
                 "prompt_tokens": prompt_estimate,
                 "completion_tokens": estimate_tokens(reply.get("text") or ""),
                 "cached_tokens": 0,
                 "estimated": True,
             }
+        if not estimated:
+            self._observe_prompt_usage(prompt_estimate, usage)
         reply["usage"] = usage
-        record = self.usage.record(target_alias, model_cfg["model"], usage)
+        pricing = self._pricing_for(target_alias)
+        usage["cost"] = runtime.compute_cost(
+            pricing,
+            int(usage.get("prompt_tokens") or 0),
+            int(usage.get("completion_tokens") or 0),
+        )
+        record = self.usage.record(target_alias, model_cfg["model"], usage, meta=self.usage_meta)
         record["requests"] = 1
         reply["record"] = record
 
@@ -1117,16 +1343,20 @@ class Agent:
             and bool(provider.get("disable_thinking_body"))
         )
         if not can_retry:
+            if account_budget:
+                self._budget_account(record, target_alias)
             return reply
 
         print("[提示] 模型返回空内容，关闭思考模式后重试一次…", file=sys.stderr)
+        nudge_system = (self._system_prompt() if system_override is None else system_override) + EMPTY_REPLY_NUDGE
         retry = self._call_model(
             messages,
             with_tools=with_tools,
             max_tokens=max_tokens,
             alias=target_alias,
             force_no_thinking=True,
-            system_override=system_override,
+            system_override=nudge_system,
+            account_budget=False,
         )
         retry_record = retry["record"]
         combined = {
@@ -1136,10 +1366,158 @@ class Agent:
             + int(retry_record.get("completion_tokens") or 0),
             "cached_tokens": int(record.get("cached_tokens") or 0) + int(retry_record.get("cached_tokens") or 0),
             "estimated": bool(record.get("estimated")) or bool(retry_record.get("estimated")),
+            "cost": float(record.get("cost") or 0.0) + float(retry_record.get("cost") or 0.0),
         }
         combined["total_tokens"] = combined["prompt_tokens"] + combined["completion_tokens"]
         retry["record"] = combined
+        if account_budget:
+            self._budget_account(combined, target_alias)
         return retry
+
+    def set_usage_context(self, **meta) -> None:
+        """Tag subsequent usage records with run/role/task dimensions."""
+        self.usage_meta = {key: value for key, value in meta.items() if value not in (None, "", [])}
+
+    def call_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int = 2048,
+        attempts: int = 3,
+        schema_hint: str = "",
+        thinking: bool = False,
+    ) -> tuple[dict | None, list[dict], str]:
+        return runtime.call_json_with_repair(
+            self._call_model,
+            system_prompt,
+            user_prompt,
+            max_tokens=max_tokens,
+            attempts=attempts,
+            thinking=thinking,
+            schema_hint=schema_hint,
+        )
+
+    def generate_plan(
+        self,
+        goal: str,
+        sop: str = "custom",
+        role_variants: dict | None = None,
+        max_tasks: int = 6,
+    ) -> tuple[runtime.Plan | None, list[dict], str]:
+        sop_cfg = runtime.SOP_TEMPLATES.get(sop) or runtime.SOP_TEMPLATES["custom"]
+        stages = "\n".join(
+            f"- {item['role']}：{item['title']}" for item in sop_cfg.get("stages") or []
+        )
+        roles = "、".join(f"{key}（{value['title']}）" for key, value in runtime.ROLES.items())
+        variants = role_variants or {}
+        variant_text = "\n".join(f"- {key}: {value}" for key, value in variants.items()) or "（默认）"
+        base_prompt = (
+            f"用户目标：\n{goal}\n\n"
+            f"SOP 模板：{sop_cfg['title']} — {sop_cfg['description']}\n"
+            f"模板阶段：\n{stages}\n\n"
+            f"可用角色：{roles}\n"
+            f"角色提示词变体：\n{variant_text}\n\n"
+            f"任务数量不超过 {max_tasks} 个。"
+        )
+        records: list[dict] = []
+        errors = ""
+        for _attempt in range(2):
+            prompt = base_prompt
+            if errors:
+                prompt += f"\n\n上一次生成的计划无效：{errors}\n请修正后重新输出完整 JSON。"
+            data, call_records, error = self.call_json(
+                runtime.PLANNER_SYSTEM_PROMPT,
+                prompt,
+                max_tokens=3072,
+                attempts=2,
+                schema_hint=runtime.PLANNER_SCHEMA_HINT,
+            )
+            records.extend(call_records)
+            if not data:
+                errors = error
+                continue
+            plan = runtime.Plan.from_model(data, goal)
+            problems = plan.validate()
+            if not problems:
+                if bool(self.cfg.get("structured_review", True)):
+                    plan, review_records = self.review_plan(plan, goal)
+                    records.extend(review_records)
+                return plan, records, ""
+            errors = "；".join(problems)
+        plan = self.fallback_plan(goal, sop)
+        return plan, records, errors or "计划生成失败，已使用内置模板"
+
+    def review_plan(self, plan: runtime.Plan, goal: str) -> tuple[runtime.Plan, list[dict]]:
+        user_prompt = (
+            f"用户目标：\n{goal}\n\n"
+            f"待审核计划：\n{json.dumps(plan.to_dict(), ensure_ascii=False, indent=2)}"
+        )
+        data, records, _error = self.call_json(
+            runtime.PLAN_REVIEWER_SYSTEM_PROMPT,
+            user_prompt,
+            max_tokens=2048,
+            attempts=1,
+            schema_hint='{"ok": true/false, "issues": ["..."], "tasks": [...]}',
+        )
+        if not data or data.get("ok", True):
+            return plan, records
+        raw_tasks = data.get("tasks")
+        if isinstance(raw_tasks, list) and raw_tasks:
+            revised = runtime.Plan.from_model({"goal": goal, "tasks": raw_tasks}, goal)
+            if not revised.validate():
+                revised.version = plan.version + 1
+                return revised, records
+        return plan, records
+
+    def review_task(self, task: runtime.Task, goal: str) -> tuple[dict, list[dict]]:
+        user_prompt = (
+            f"总体目标：\n{goal}\n\n"
+            f"当前任务：{task.title}\n"
+            f"任务指令：\n{task.instruction}\n\n"
+            f"实际结果：\n{task.result or '（空）'}\n\n"
+            f"产物：{', '.join(task.artifacts) or '（无）'}"
+        )
+        data, records, error = self.call_json(
+            runtime.TASK_REVIEWER_SYSTEM_PROMPT,
+            user_prompt,
+            max_tokens=1024,
+            attempts=2,
+            schema_hint='{"accepted": true/false, "reason": "...", "next_steps": "..."}',
+        )
+        if not data:
+            return {"accepted": True, "reason": error or "验收调用失败，按完成处理", "next_steps": ""}, records
+        accepted = data.get("accepted", True)
+        if isinstance(accepted, str):
+            accepted = accepted.strip().lower() in {"true", "yes", "1", "accepted"}
+        else:
+            accepted = bool(accepted)
+        return {
+            "accepted": accepted,
+            "reason": str(data.get("reason") or ""),
+            "next_steps": str(data.get("next_steps") or ""),
+        }, records
+
+    def fallback_plan(self, goal: str, sop: str = "custom") -> runtime.Plan:
+        sop_cfg = runtime.SOP_TEMPLATES.get(sop) or runtime.SOP_TEMPLATES["custom"]
+        stages = sop_cfg.get("stages") or [{"role": "executor", "title": "执行"}]
+        tasks: list[runtime.Task] = []
+        previous = ""
+        for index, stage in enumerate(stages, start=1):
+            task = runtime.Task(
+                id=f"t{index}",
+                title=stage.get("title") or f"步骤 {index}",
+                instruction=(
+                    f"总体目标：{goal}\n"
+                    f"当前步骤：{stage.get('title') or '执行'}\n"
+                    "完成本步骤并把结果写清楚；如果需要文件产物，写入当前运行的 artifacts 目录。"
+                ),
+                role=str(stage.get("role") or "executor"),
+                depends_on=[previous] if previous else [],
+            )
+            tasks.append(task)
+            previous = task.id
+        return runtime.Plan(goal=goal, tasks=tasks)
 
     def _needs_approval(self, name: str, arguments: dict) -> bool:
         mode = self.approval_mode
@@ -1374,9 +1752,32 @@ class Agent:
         }
 
     def context_tokens(self) -> int:
-        """当前上下文的估算 token 数（与真实请求口径一致）。"""
+        """当前上下文的估算 token 数（按接口实际用量校正过）。"""
         tools = TOOL_DEFS if self.tools_enabled else []
-        return estimate_messages_tokens(self.messages, self._system_prompt(), tools)
+        raw = estimate_messages_tokens(self.messages, self._system_prompt(), tools)
+        if not raw:
+            return 0
+        return int(raw * self.prompt_ratio)
+
+    def _observe_prompt_usage(self, estimate: int, usage: dict) -> None:
+        """用接口返回的真实 prompt_tokens 校正估算比例，避免压缩阈值被低估绕过。"""
+        if not estimate or usage.get("estimated"):
+            return
+        actual = int(usage.get("prompt_tokens") or 0)
+        if actual <= 0:
+            return
+        ratio = actual / estimate
+        if not 0.5 <= ratio <= 4.0:
+            return
+        self.prompt_ratio = max(0.6, min(3.0, self.prompt_ratio * 0.65 + ratio * 0.35))
+
+    def _context_threshold(self, settings: dict) -> int:
+        """压缩阈值：既要低于配置值，也要给模型上下文留出安全余量。"""
+        threshold = int(settings["threshold"])
+        max_context = int(self._model().get("max_context") or 0)
+        if max_context:
+            threshold = min(threshold, max(8192, int(max_context * 0.62)))
+        return threshold
 
     def _summarize_messages(self, chunk: list) -> str:
         """让模型把一段历史压缩成摘要；失败时退回规则摘要。"""
@@ -1424,6 +1825,23 @@ class Agent:
             changed += 1
         return changed
 
+    def _shrink_message_texts(self, messages: list, limit: int) -> int:
+        """截断过长的普通消息正文（保留最后一条用户消息的原文）。"""
+        last_user = -1
+        for index, message in enumerate(messages):
+            if message.get("role") == "user":
+                last_user = index
+        changed = 0
+        for index, message in enumerate(messages):
+            if index == last_user or message.get("role") == "tool":
+                continue
+            content = str(message.get("content") or "")
+            if len(content) <= limit:
+                continue
+            message["content"] = content[:limit] + "\n...[上下文压缩：内容已截断]"
+            changed += 1
+        return changed
+
     def _cut_index(self, keep: int) -> int:
         """计算可安全丢弃的边界：切点之后第一条消息必须是 user。
 
@@ -1451,7 +1869,7 @@ class Agent:
             return {"compressed": False, "reason": "disabled"}
 
         before = self.context_tokens()
-        threshold = settings["threshold"]
+        threshold = self._context_threshold(settings)
         if before <= threshold and not force:
             return {
                 "compressed": False,
@@ -1492,6 +1910,16 @@ class Agent:
             # 仍然超标：下一轮把保留条数减半，直到 2 条
             keep = max(2, keep // 2)
 
+        # 兜底：摘要仍压不到阈值时，进一步截断工具输出与普通消息正文
+        if self.context_tokens() > threshold:
+            shrunk += self._shrink_tool_outputs(
+                self.messages, max(200, settings["shrink_chars"] // 3)
+            )
+        if self.context_tokens() > threshold:
+            shrunk += self._shrink_message_texts(self.messages, 4000)
+        if self.context_tokens() > threshold:
+            shrunk += self._shrink_message_texts(self.messages, 1500)
+
         after = self.context_tokens()
         result = {
             "compressed": after < before,
@@ -1516,6 +1944,22 @@ class Agent:
             )
         return result
 
+    def _ensure_headroom(self, max_tokens: int | None = None) -> None:
+        """调用模型前保证上下文没有逼近 max_context，必要时强制压缩。"""
+        max_context = int(self._model().get("max_context") or 0)
+        if not max_context:
+            return
+        reserve = int(max_tokens or self._model().get("max_tokens") or 8192)
+        budget = int(max_context * 0.95)
+        if self.context_tokens() + reserve <= budget:
+            return
+        self.compress_context(force=True)
+        if self.context_tokens() + reserve > budget:
+            self._shrink_tool_outputs(self.messages, 400)
+            self._shrink_message_texts(self.messages, 4000)
+        if self.context_tokens() + reserve > budget:
+            self.compress_context(force=True)
+
     def _write_archive(self) -> None:
         """把归档的原始消息写入磁盘，便于回溯。"""
         if not self.archive:
@@ -1532,12 +1976,132 @@ class Agent:
         except OSError:
             pass
 
-    def turn(self, text: str, thinking: bool | None = None) -> dict:
-        self.messages.append({"role": "user", "content": text, "ts": now_iso()})
+    def _wrap_up_reply(self, capped: bool = False) -> tuple[str, dict]:
+        """基于执行记录生成可见总结。
+
+        长工具链末尾直接让模型继续回答时，部分模型会只返回思考或空内容；
+        改用纯文本执行记录单独总结，能稳定得到可见回复，也避免把占位错误写进历史。
+        """
+        transcript = render_transcript(self.messages, tool_limit=400)
+        if len(transcript) > 60000:
+            transcript = transcript[:60000] + "\n…（更早内容已省略）"
+        system_prompt = WRAPUP_SYSTEM_PROMPT
+        if capped:
+            system_prompt += "\n" + WRAPUP_CONSTRAINT
+        prefix = ""
+        if self.context_summary:
+            prefix = "此前对话摘要：\n" + self.context_summary + "\n\n"
+        instruction = prefix + "下面是本次任务的执行记录，请输出给用户的最终答复：\n\n" + transcript
+        record = {}
+        try:
+            reply = self._call_model(
+                [{"role": "user", "content": instruction}],
+                with_tools=False,
+                max_tokens=2048,
+                system_override=system_prompt,
+                thinking=False,
+            )
+            record = reply.get("record") or {}
+            text = (reply.get("text") or "").strip()
+            if text:
+                return text, record
+        except Exception:
+            pass
+        return self._local_progress_note(capped), record
+
+    def _local_progress_note(self, capped: bool = False) -> str:
+        tools = [m for m in self.messages if m.get("role") == "tool"]
+        last = compact(str((tools[-1] if tools else {}).get("content") or ""), 500)
+        head = "本轮已达到工具调用上限" if capped else "模型本轮没有返回可见文字"
+        parts = [head + "，以下是当前进度。"]
+        if tools:
+            parts.append(f"本轮已执行 {len(tools)} 次工具调用，最近一次输出：\n{last}")
+        parts.append("已完成的操作都已保存在磁盘上。回复「继续」可以接着做；新建会话可以缩短上下文。")
+        return "\n\n".join(parts)
+
+    def _stop_note(self, head: str, reason: str, hint: str = "") -> str:
+        tools = [m for m in self.messages if m.get("role") == "tool"]
+        last = compact(str((tools[-1] if tools else {}).get("content") or ""), 500)
+        parts = [f"{head}：{reason}"]
+        if tools:
+            parts.append(f"本轮已执行 {len(tools)} 次工具调用，最近一次输出：\n{last}")
+        parts.append(
+            hint or "已完成的操作都保存在磁盘上。调整预算或限制后可以重试；回复「继续」也可以接着做。"
+        )
+        return "\n\n".join(parts)
+
+    def _evaluate_completion(self, candidate: str) -> dict:
+        """判断达到工具上限后的候选答复是否已满足用户请求。
+
+        解析或调用失败时一律按“已满足”处理，避免无谓地消耗 Token 或陷入循环。
+        """
+        request = ""
+        for message in reversed(self.messages):
+            if message.get("role") == "user" and isinstance(message.get("content"), str):
+                request = message["content"]
+                break
+        if not request:
+            return {"satisfied": True, "reason": "没有可对照的用户请求"}
+        transcript = render_transcript(self.messages, tool_limit=300)
+        if len(transcript) > 40000:
+            transcript = transcript[:40000] + "\n…（更早内容已省略）"
+        payload = (
+            "用户请求：\n"
+            + request
+            + "\n\n执行记录：\n"
+            + transcript
+            + "\n\n候选最终答复：\n"
+            + (candidate or "(空)")
+        )
+        record = {}
+        try:
+            reply = self._call_model(
+                [{"role": "user", "content": payload}],
+                with_tools=False,
+                max_tokens=512,
+                system_override=EVAL_SYSTEM_PROMPT,
+                thinking=False,
+            )
+            record = reply.get("record") or {}
+            raw = (reply.get("text") or "").strip()
+        except Exception as exc:
+            return {
+                "satisfied": True,
+                "reason": f"验收调用失败，按已完成处理：{compact(str(exc), 120)}",
+                "record": record,
+            }
+        verdict = parse_verdict(raw)
+        verdict["record"] = record
+        return verdict
+
+    def turn(
+        self,
+        text: str,
+        thinking: bool | None = None,
+        *,
+        clarify_check: bool = True,
+        auto_continue: bool | None = None,
+        max_steps_override: int | None = None,
+    ) -> dict:
+        self.messages.append(
+            runtime.make_message("user", text, cause_by="user", sent_from="user")
+        )
         self.compress_context()
-        clarify_only = is_generation_inquiry(text)
+        clarify_only = is_generation_inquiry(text) if clarify_check else False
         self.turn_constraint = CLARIFY_CONSTRAINT if clarify_only else ""
-        max_steps = int(self.cfg.get("max_tool_steps") or 20)
+        max_steps = int(max_steps_override or self.cfg.get("max_tool_steps") or 40)
+        auto_rounds = (
+            max(0, min(5, int(self.cfg.get("auto_continue_rounds") or 0)))
+            if auto_continue is not False
+            else 0
+        )
+        rounds_total = 1 + auto_rounds
+        turn_started = time.time()
+        guard_hit = ""
+        budget_hit = ""
+        overflow_hit = ""
+        tool_signatures: dict[str, int] = {}
+        last_signature = ""
         turn_prompt = 0
         turn_completion = 0
         turn_cached = 0
@@ -1545,96 +2109,230 @@ class Agent:
         turn_tools = 0
         turn_estimated = False
         answer_text = ""
-        for step in range(max_steps + 1):
-            with_tools = self.tools_enabled and step < max_steps and not clarify_only
-            reply = self._call_model(
-                self.messages,
-                with_tools=with_tools,
-                max_tokens=900 if clarify_only else None,
-                thinking=thinking,
-            )
-            record = reply["record"]
-            turn_requests += int(record.get("requests") or 1)
-            turn_estimated = turn_estimated or bool(record["estimated"])
-            turn_prompt += record["prompt_tokens"]
-            turn_completion += record["completion_tokens"]
+        final_reasoning = None
+        final_blocks = None
+
+        def add_usage(record: dict) -> None:
+            nonlocal turn_prompt, turn_completion, turn_cached, turn_requests
+            nonlocal turn_tools, turn_estimated
+            if not record:
+                return
+            turn_requests += int(record.get("requests") or 0)
+            turn_estimated = turn_estimated or bool(record.get("estimated"))
+            turn_prompt += int(record.get("prompt_tokens") or 0)
+            turn_completion += int(record.get("completion_tokens") or 0)
             turn_cached += int(record.get("cached_tokens") or 0)
-            step_ts = now_iso()
 
-            if reply.get("reasoning"):
-                emitted = self._emit("reasoning", text=reply["reasoning"], ts=step_ts)
-                if not emitted and self.verbose:
-                    print(f"\n[思考] {compact(reply['reasoning'], 1000)}", file=sys.stderr)
-
-            if reply["tool_calls"] and with_tools:
-                assistant_message = {
-                    "role": "assistant",
-                    "content": reply["text"] or None,
-                    "tool_calls": reply["tool_calls"],
-                    "ts": step_ts,
-                    "_provider": self._provider()[0],
-                }
-                if reply.get("reasoning"):
-                    assistant_message["reasoning"] = reply["reasoning"]
-                if reply.get("blocks"):
-                    assistant_message["_anthropic_blocks"] = reply["blocks"]
-                self.messages.append(assistant_message)
-                for call in reply["tool_calls"]:
-                    arguments = call.get("arguments") or {}
-                    turn_tools += 1
-                    if not self._emit(
-                        "tool_call", id=call.get("id") or "", name=call["name"], arguments=arguments, ts=step_ts
-                    ):
-                        print(f"\n→ {call['name']}({compact(arguments, 300)})", flush=True)
-                    result = self.execute_tool(call["name"], arguments)
-                    summary = compact(result, 200)
-                    result_ts = now_iso()
-                    if not self._emit(
-                        "tool_result",
-                        id=call.get("id") or "",
-                        name=call["name"],
-                        summary=summary,
-                        output=result,
-                        ts=result_ts,
-                    ):
-                        print(f"← {summary}", flush=True)
-                    self.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call["id"],
-                            "name": call["name"],
-                            "content": result,
-                            "ts": result_ts,
-                        }
+        for round_index in range(rounds_total):
+            exhausted = True
+            for _step in range(max_steps):
+                if self.guard_max_seconds and time.time() - turn_started > self.guard_max_seconds:
+                    guard_hit = f"本轮执行超过 {self.guard_max_seconds} 秒"
+                    break
+                with_tools = self.tools_enabled and not clarify_only
+                self._ensure_headroom(900 if clarify_only else None)
+                try:
+                    reply = self._call_model(
+                        self.messages,
+                        with_tools=with_tools,
+                        max_tokens=900 if clarify_only else None,
+                        thinking=thinking,
                     )
-                self.compress_context()
-                continue
+                except ContextOverflow as exc:
+                    # 压缩后重试一次；仍然超限就给出可见说明，不把原始错误抛给用户
+                    self.compress_context(force=True)
+                    self._shrink_tool_outputs(self.messages, 400)
+                    try:
+                        reply = self._call_model(
+                            self.messages,
+                            with_tools=with_tools,
+                            max_tokens=900 if clarify_only else None,
+                            thinking=thinking,
+                        )
+                    except ContextOverflow as retry_exc:
+                        overflow_hit = compact(str(retry_exc) or str(exc), 400)
+                        break
+                    except BudgetExceeded as retry_exc:
+                        budget_hit = str(retry_exc)
+                        break
+                except BudgetExceeded as exc:
+                    budget_hit = str(exc)
+                    break
+                add_usage(reply["record"])
+                step_ts = now_iso()
 
-            answer_text = reply["text"] or "模型本次没有返回可见内容，已自动重试仍未成功。请重试，或切换到其他模型。"
-            if clarify_only and (not reply["text"] or len(answer_text) > 500):
-                answer_text = CLARIFY_REPLY
-            final_ts = now_iso()
-            final_message = {
-                "role": "assistant",
-                "content": answer_text,
-                "ts": final_ts,
-                "_provider": self._provider()[0],
-                "_anthropic_blocks": reply.get("blocks"),
-            }
-            if reply.get("reasoning"):
-                final_message["reasoning"] = reply["reasoning"]
-            self.messages.append(final_message)
-            if not self._emit("answer", text=answer_text, ts=final_ts):
-                print("\n" + answer_text)
-            break
+                if reply.get("reasoning"):
+                    emitted = self._emit("reasoning", text=reply["reasoning"], ts=step_ts)
+                    if not emitted and self.verbose:
+                        print(f"\n[思考] {compact(reply['reasoning'], 1000)}", file=sys.stderr)
+
+                if reply["tool_calls"] and with_tools:
+                    assistant_message = runtime.make_message(
+                        "assistant",
+                        reply["text"] or None,
+                        sent_from="agent",
+                        cause_by="tool_step",
+                        tool_calls=reply["tool_calls"],
+                        _provider=self._provider()[0],
+                        ts=step_ts,
+                    )
+                    if reply.get("reasoning"):
+                        assistant_message["reasoning"] = reply["reasoning"]
+                    if reply.get("blocks"):
+                        assistant_message["_anthropic_blocks"] = reply["blocks"]
+                    self.messages.append(assistant_message)
+                    for call in reply["tool_calls"]:
+                        arguments = call.get("arguments") or {}
+                        signature = call["name"] + ":" + json.dumps(
+                            arguments, ensure_ascii=False, sort_keys=True
+                        )
+                        repeat_count = tool_signatures.get(signature, 0) + 1
+                        tool_signatures[signature] = repeat_count
+                        if repeat_count >= self.guard_max_repeat:
+                            guard_hit = (
+                                f"检测到重复工具调用 {call['name']} 已 {repeat_count} 次，"
+                                "已停止以避免循环"
+                            )
+                            self.messages.append(
+                                runtime.make_message(
+                                    "tool",
+                                    "已停止：检测到重复工具调用",
+                                    tool_call_id=call["id"],
+                                    name=call["name"],
+                                    cause_by=call["name"],
+                                )
+                            )
+                            break
+                        turn_tools += 1
+                        if not self._emit(
+                            "tool_call",
+                            id=call.get("id") or "",
+                            name=call["name"],
+                            arguments=arguments,
+                            ts=step_ts,
+                        ):
+                            print(f"\n→ {call['name']}({compact(arguments, 300)})", flush=True)
+                        result = self.execute_tool(call["name"], arguments)
+                        summary = compact(result, 200)
+                        result_ts = now_iso()
+                        if not self._emit(
+                            "tool_result",
+                            id=call.get("id") or "",
+                            name=call["name"],
+                            summary=summary,
+                            output=result,
+                            ts=result_ts,
+                        ):
+                            print(f"← {summary}", flush=True)
+                        self.messages.append(
+                            runtime.make_message(
+                                "tool",
+                                result,
+                                tool_call_id=call["id"],
+                                name=call["name"],
+                                cause_by=call["name"],
+                                ts=result_ts,
+                            )
+                        )
+                    if guard_hit:
+                        break
+                    self.compress_context()
+                    continue
+
+                answer_text = (reply["text"] or "").strip()
+                if not answer_text:
+                    if clarify_only:
+                        answer_text = CLARIFY_REPLY
+                    else:
+                        # 模型只返回思考或空消息：不再把占位错误写进历史，
+                        # 而是用执行记录生成一次可见总结。
+                        answer_text, wrap_record = self._wrap_up_reply()
+                        add_usage(wrap_record)
+                if clarify_only and len(answer_text) > 500:
+                    answer_text = CLARIFY_REPLY
+                final_reasoning = reply.get("reasoning")
+                final_blocks = reply.get("blocks")
+                exhausted = False
+                break
+
+            if budget_hit:
+                answer_text = self._stop_note("预算已用尽", budget_hit)
+                final_reasoning = None
+                final_blocks = None
+                break
+            if guard_hit:
+                answer_text = self._stop_note("已触发防护停止", guard_hit)
+                final_reasoning = None
+                final_blocks = None
+                break
+            if overflow_hit:
+                answer_text = self._stop_note(
+                    "上下文已超出模型上限",
+                    overflow_hit,
+                    hint=(
+                        "已完成的操作都保存在磁盘上。回复「继续」我会在压缩上下文后接着做；"
+                        "新建会话也能避免上下文继续变大。"
+                    ),
+                )
+                final_reasoning = None
+                final_blocks = None
+                break
+
+            if not exhausted:
+                break
+
+            # 工具步数用完：先用执行记录生成收尾总结。
+            candidate, wrap_record = self._wrap_up_reply(capped=True)
+            add_usage(wrap_record)
+            answer_text = candidate
+            final_reasoning = None
+            final_blocks = None
+            if round_index >= rounds_total - 1:
+                break
+
+            self._emit("notice", message="本轮已达到工具调用上限，正在自动检查结果是否完整…")
+            verdict = self._evaluate_completion(candidate)
+            add_usage(verdict.get("record") or {})
+            if verdict.get("satisfied", True):
+                self._emit("notice", message="自动检查完成：结果已满足要求")
+                break
+            reason = compact(str(verdict.get("reason") or "任务尚未完成"), 120)
+            self._emit("notice", message=f"自动检查：{reason}，继续执行…")
+            self.turn_constraint = AUTO_CONTINUE_CONSTRAINT
+            next_steps = str(verdict.get("next_steps") or "").strip()
+            if next_steps:
+                self.turn_constraint += "\n剩余步骤：" + compact(next_steps, 500)
 
         self.turn_constraint = ""
+        if not answer_text.strip():
+            # 最终兜底：任何路径都不能把空回复交给用户
+            answer_text = self._local_progress_note()
+        final_ts = now_iso()
+        final_message = runtime.make_message(
+            "assistant",
+            answer_text,
+            sent_from="agent",
+            cause_by="final",
+            _provider=self._provider()[0],
+            ts=final_ts,
+        )
+        if final_reasoning:
+            final_message["reasoning"] = final_reasoning
+        if final_blocks:
+            final_message["_anthropic_blocks"] = final_blocks
+        self.messages.append(final_message)
+        if not self._emit("answer", text=answer_text, ts=final_ts):
+            print("\n" + answer_text)
+
         model_cfg = self._model()
         max_context = int(model_cfg.get("max_context") or 0)
         totals = self.usage.session_totals()
         summary = {
             "answer": answer_text,
             "model": self.alias,
+            "budget": self.budget.to_dict() if self.budget else None,
+            "stopped": bool(budget_hit or guard_hit or overflow_hit),
+            "stop_reason": budget_hit or guard_hit or overflow_hit,
             "turn": {
                 "prompt_tokens": turn_prompt,
                 "completion_tokens": turn_completion,
@@ -1688,6 +2386,396 @@ class Agent:
                 )
             except Exception as exc:
                 print(f"✗ {alias:<12} {model_cfg['model']:<32} {exc}")
+
+
+class TeamRunner:
+    """Sequential, resumable team executor built on top of ``Agent``.
+
+    It intentionally stays lightweight: planning and review are structured
+    model calls, execution reuses ``Agent.turn`` (tools, approvals, SSE), and
+    every state transition is persisted so a run can be resumed after a restart.
+    """
+
+    def __init__(
+        self,
+        agent: Agent,
+        state: runtime.RunState,
+        store: runtime.RunStore,
+        *,
+        emit=None,
+        decision_handler=None,
+        max_steps_per_task: int = 24,
+    ):
+        self.agent = agent
+        self.state = state
+        self.store = store
+        self.emit = emit
+        self.decision_handler = decision_handler
+        self.max_steps_per_task = max_steps_per_task
+        self.original_system_prompt = agent.system_prompt
+        self.original_alias = agent.alias
+
+    # -- plumbing -------------------------------------------------------
+    def _save(self) -> None:
+        self.state.touch()
+        self.store.save(self.state)
+
+    def _event(self, kind: str, **data) -> dict:
+        event = self.state.add_event(kind, **data)
+        self._save()
+        if self.emit:
+            try:
+                self.emit(event)
+            except Exception:
+                pass
+        return event
+
+    def _role(self, role: str) -> dict:
+        cfg = self.state.roles.setdefault(role, {})
+        cfg.setdefault("title", (runtime.ROLES.get(role) or {}).get("title", role))
+        cfg.setdefault("status", "idle")
+        cfg.setdefault("tokens", 0)
+        cfg.setdefault("task_id", "")
+        return cfg
+
+    def _set_role(self, role: str, **changes) -> None:
+        cfg = self._role(role)
+        cfg.update(changes)
+        self._event("role_status", role=role, **cfg)
+
+    def _decision(self, kind: str, payload: dict) -> dict:
+        if not self.decision_handler:
+            return {"action": "approve"}
+        try:
+            decision = self.decision_handler(self.state.id, kind, payload)
+        except Exception:
+            decision = {"action": "approve"}
+        return decision if isinstance(decision, dict) else {"action": "approve"}
+
+    # -- plan ------------------------------------------------------------
+    def _ensure_plan(self) -> None:
+        if self.state.plan and self.state.plan.tasks:
+            return
+        self.state.status = "planning"
+        self._event("run_start", goal=self.state.goal, sop=self.state.sop, strategy=self.state.strategy)
+        self.agent.set_usage_context(run_id=self.state.id, role="planner", sop=self.state.sop)
+        try:
+            plan, records, error = self.agent.generate_plan(
+                self.state.goal,
+                sop=self.state.sop,
+                role_variants={key: value.get("variant") for key, value in self.state.roles.items() if value.get("variant")},
+            )
+        finally:
+            self.agent.set_usage_context()
+        if not plan:
+            raise AgentError(error or "计划生成失败")
+        self.state.plan = plan
+        if error:
+            self.state.notes.append(error)
+        self.state.status = "awaiting_plan"
+        for task in plan.tasks:
+            role = self._role(task.role)
+            role["task_id"] = task.id
+            role.setdefault("model", "")
+        self._event("plan", plan=plan.to_dict(), notes=error)
+        self._save()
+
+    def _approve_plan(self) -> bool:
+        if self.state.roles.get("_plan_approved"):
+            return True
+        if self.state.review_mode == "off" or not self.decision_handler:
+            self.state.roles["_plan_approved"] = True
+            return True
+        decision = self._decision(
+            "plan",
+            {
+                "run_id": self.state.id,
+                "goal": self.state.goal,
+                "plan": self.state.plan.to_dict() if self.state.plan else None,
+            },
+        )
+        action = str(decision.get("action") or "approve")
+        if action == "cancel":
+            self.state.status = "cancelled"
+            self._event("run_error", error="用户取消了计划")
+            return False
+        tasks = decision.get("tasks")
+        if action == "edit" and isinstance(tasks, list) and tasks and self.state.plan:
+            revised = runtime.Plan.from_model({"goal": self.state.goal, "tasks": tasks}, self.state.goal)
+            if not revised.validate():
+                revised.version = self.state.plan.version + 1
+                self.state.plan = revised
+                self._event("plan", plan=revised.to_dict(), edited=True)
+        self.state.roles["_plan_approved"] = True
+        return True
+
+    # -- execution -------------------------------------------------------
+    def _task_prompt(self, task: runtime.Task) -> str:
+        done = [item for item in (self.state.plan.tasks if self.state.plan else []) if item.status == "done"]
+        context = "\n".join(f"- {item.title}：{compact(item.result, 500)}" for item in done[-6:])
+        artifacts_dir = self.store.artifacts_dir(self.state.id)
+        variant = (self.state.roles.get(task.role) or {}).get("variant") or "standard"
+        prompt = (
+            f"你是团队中的{runtime.ROLES.get(task.role, {}).get('title', task.role)}。\n"
+            f"总体目标：\n{self.state.goal}\n\n"
+            f"当前任务：{task.title}\n{task.instruction}\n\n"
+        )
+        if context:
+            prompt += f"已完成步骤的结论：\n{context}\n\n"
+        prompt += (
+            f"文件产物目录：{artifacts_dir}\n"
+            "如果需要生成文件，请把最终产物写入该目录；完成后说明实际执行内容、结果和产物文件名。\n"
+            "只完成当前任务，不要重复已完成步骤，不要执行与当前任务无关的破坏性操作。"
+        )
+        return prompt, variant
+
+    def _apply_role(self, role: str) -> tuple[str, str]:
+        cfg = self._role(role)
+        model = str(cfg.get("model") or self.original_alias)
+        if model not in self.agent.models:
+            model = self.original_alias
+        self.agent.alias = model
+        self.agent.model = self.agent._model()
+        variant = str(cfg.get("variant") or "standard")
+        self.agent.system_prompt = runtime.role_prompt(role, variant)
+        self.agent.set_usage_context(
+            run_id=self.state.id,
+            role=role,
+            sop=self.state.sop,
+            task_id=cfg.get("task_id") or "",
+        )
+        return model, variant
+
+    def _restore(self) -> None:
+        self.agent.system_prompt = self.original_system_prompt
+        self.agent.alias = self.original_alias
+        self.agent.model = self.agent._model()
+        self.agent.set_usage_context()
+
+    def _review(self, task: runtime.Task) -> dict:
+        if self.state.review_mode == "off":
+            return {"accepted": True, "reason": "已关闭验收", "next_steps": ""}
+        if self.state.review_mode == "human":
+            decision = self._decision(
+                "task",
+                {"run_id": self.state.id, "goal": self.state.goal, "task": task.to_dict()},
+            )
+            action = str(decision.get("action") or "accept")
+            if action == "redo":
+                return {"accepted": False, "reason": "用户要求重做", "next_steps": str(decision.get("note") or "")}
+            if action == "cancel":
+                return {"accepted": False, "cancelled": True, "reason": "用户取消运行", "next_steps": ""}
+            return {"accepted": True, "reason": "用户已接受", "next_steps": ""}
+        model, variant = self._apply_role("reviewer")
+        self._set_role("reviewer", model=model, variant=variant, status="running", task_id=task.id)
+        try:
+            verdict, _records = self.agent.review_task(task, self.state.goal)
+        finally:
+            self.agent.set_usage_context()
+            self._restore()
+            self._set_role("reviewer", status="done", task_id=task.id)
+        return verdict
+
+    def _execute_task(self, task: runtime.Task) -> dict:
+        if not self.state.plan:
+            return {"ok": False, "error": "缺少计划"}
+        self.state.plan.mark(task.id, "running")
+        task.started_at = runtime.now_iso()
+        self._set_role(task.role, status="running", task_id=task.id)
+        self._event("task_update", task=task.to_dict(), plan=self.state.plan.to_dict())
+
+        model, variant = self._apply_role(task.role)
+        self._set_role(task.role, model=model, variant=variant)
+        prompt, _variant = self._task_prompt(task)
+        started = time.time()
+        thinking = (self.state.roles.get(task.role) or {}).get("thinking")
+        result: dict = {}
+        original_sink = self.agent.event_sink
+
+        def task_sink(event: dict) -> None:
+            if isinstance(event, dict) and event.get("type") == "answer":
+                event = dict(event)
+                event["type"] = "task_answer"
+                event["task_id"] = task.id
+                event["role"] = task.role
+            try:
+                original_sink(event)
+            except Exception:
+                pass
+
+        if original_sink:
+            self.agent.event_sink = task_sink
+        try:
+            result = self.agent.turn(
+                prompt,
+                thinking=bool(thinking) if thinking is not None else None,
+                clarify_check=False,
+                auto_continue=False,
+                max_steps_override=self.max_steps_per_task,
+            )
+        except AgentError as exc:
+            self.state.plan.mark(task.id, "failed", str(exc))
+            self._set_role(task.role, status="failed", task_id=task.id)
+            self._event("task_update", task=task.to_dict(), plan=self.state.plan.to_dict(), error=str(exc))
+            return {"ok": False, "error": str(exc), "result": result}
+        finally:
+            self.agent.event_sink = original_sink
+            self._restore()
+
+        answer = str(result.get("answer") or "")
+        tokens = int((result.get("turn") or {}).get("total_tokens") or 0)
+        role = self._role(task.role)
+        role["tokens"] = int(role.get("tokens") or 0) + tokens
+        new_artifacts = self.store.scan_artifacts(self.state, since_ts=started - 1)
+        known = {item.path for item in self.state.artifacts}
+        new_artifacts = [item for item in new_artifacts if item.path not in known]
+        for artifact in new_artifacts:
+            artifact.task_id = task.id
+            self.state.add_artifact(artifact)
+            self._event("artifact", artifact=artifact.to_dict(), task_id=task.id)
+        task.result = answer
+        task.artifacts = [item.name for item in new_artifacts]
+        task.status = "awaiting_review" if self.state.review_mode != "off" else "done"
+        self._event("task_update", task=task.to_dict(), plan=self.state.plan.to_dict())
+
+        verdict = self._review(task)
+        if verdict.get("cancelled"):
+            self.state.status = "cancelled"
+            return {"ok": False, "cancelled": True, "error": "用户取消运行", "result": result}
+        if verdict.get("accepted", True):
+            self.state.plan.finish(task.id, answer, task.artifacts)
+            self._set_role(task.role, status="done", task_id=task.id)
+            self._event(
+                "task_review",
+                task=task.to_dict(),
+                accepted=True,
+                reason=str(verdict.get("reason") or ""),
+            )
+            self._event("task_update", task=task.to_dict(), plan=self.state.plan.to_dict())
+            return {"ok": True, "result": result, "verdict": verdict}
+
+        reason = str(verdict.get("reason") or "任务未通过验收")
+        next_steps = str(verdict.get("next_steps") or "")
+        self.state.notes.append(f"{task.title}：{reason}")
+        task.review = reason
+        if task.attempts >= 2:
+            self.state.plan.mark(task.id, "failed", reason)
+            self._set_role(task.role, status="failed", task_id=task.id)
+            self._event(
+                "task_review",
+                task=task.to_dict(),
+                accepted=False,
+                reason=reason,
+                next_steps=next_steps,
+            )
+            self._event("task_update", task=task.to_dict(), plan=self.state.plan.to_dict())
+            return {"ok": False, "error": reason, "result": result, "verdict": verdict}
+        self._event(
+            "task_review",
+            task=task.to_dict(),
+            accepted=False,
+            reason=reason,
+            next_steps=next_steps,
+        )
+        self.state.plan.reset(task.id, keep_result=True)
+        self.state.plan.current_task_id = task.id
+        return {"ok": None, "retry": True, "verdict": verdict}
+
+    def run(self) -> dict:
+        self.agent.budget = self.state.budget
+        self._ensure_plan()
+        if not self._approve_plan():
+            return self._finish(cancelled=True)
+        self.state.status = "running"
+        self._save()
+        plan = self.state.plan
+        assert plan is not None
+        # ordered strategy still respects dependencies; plan strategy uses the same
+        # topological order but was generated with dependency metadata.
+        for task in plan.order():
+            if task.status == "done":
+                continue
+            if self.state.budget.check():
+                self.state.status = "failed"
+                self.state.error = self.state.budget.check() or "预算已用尽"
+                self._event("run_error", error=self.state.error)
+                break
+            result = self._execute_task(task)
+            if result.get("cancelled"):
+                break
+            if result.get("retry"):
+                # One immediate retry with the reviewer feedback in the instruction.
+                verdict = result.get("verdict") or {}
+                task.instruction = (
+                    task.instruction
+                    + "\n\n上一次验收未通过：" + str(verdict.get("reason") or "")
+                    + ("\n返工建议：" + str(verdict.get("next_steps") or "") if verdict.get("next_steps") else "")
+                )
+                result = self._execute_task(task)
+                if result.get("ok") is False:
+                    continue
+            if result.get("ok") is False and not result.get("retry"):
+                continue
+        if self.state.status not in ("cancelled", "failed"):
+            progress = plan.progress()
+            if progress["failed"]:
+                self.state.status = "failed"
+                self.state.error = self.state.error or f"{progress['failed']} 个任务未通过验收"
+            else:
+                self.state.status = "done"
+        return self._finish()
+
+    def _finish(self, cancelled: bool = False) -> dict:
+        plan = self.state.plan
+        progress = plan.progress() if plan else {"total": 0, "done": 0, "failed": 0, "percent": 0}
+        if cancelled:
+            head = "团队任务已取消。"
+        elif self.state.status == "failed":
+            head = "团队任务未全部完成。"
+        else:
+            head = "团队任务已完成。"
+        lines = [head, f"计划进度：{progress['done']}/{progress['total']} 个任务完成。"]
+        if plan:
+            for task in plan.order():
+                marker = {"done": "✓", "failed": "✗", "running": "…", "pending": "·"}.get(task.status, "·")
+                lines.append(f"{marker} {task.title}（{task.role}）")
+        if self.state.artifacts:
+            lines.append("产物：" + "、".join(item.name for item in self.state.artifacts[:12]))
+        if self.state.error:
+            lines.append("错误：" + self.state.error)
+        budget = self.state.budget
+        if budget.used_tokens:
+            lines.append(f"本次运行 Token：{budget.used_tokens:,}，费用：${budget.used_cost:.4f}")
+        answer = "\n".join(lines)
+        self.state.status = self.state.status or "done"
+        self._event(
+            "run_done" if self.state.status == "done" else "run_error",
+            answer=answer,
+            run=self.state.summary(),
+            plan=plan.to_dict() if plan else None,
+        )
+        self._save()
+        final_message = runtime.make_message(
+            "assistant",
+            answer,
+            sent_from="team",
+            cause_by="run_final",
+            metadata={"run_id": self.state.id},
+        )
+        self.agent.messages.append(final_message)
+        if self.emit:
+            try:
+                self.emit({"type": "answer", "text": answer, "ts": final_message["ts"], "run_id": self.state.id})
+            except Exception:
+                pass
+        return {
+            "answer": answer,
+            "run": self.state.summary(),
+            "plan": plan.to_dict() if plan else None,
+            "events": self.state.events,
+            "artifacts": [item.to_dict() for item in self.state.artifacts],
+            "budget": self.state.budget.to_dict(),
+        }
 
 
 def print_models(agent: Agent) -> None:
